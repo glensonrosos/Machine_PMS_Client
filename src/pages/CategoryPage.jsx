@@ -6,6 +6,9 @@ import {
   Button,
   Checkbox,
   Divider,
+  Dialog,
+  DialogTitle,
+  DialogContent,
   FormControl,
   FormControlLabel,
   InputLabel,
@@ -25,6 +28,7 @@ import { useAuth } from '../state/auth.jsx';
 import { getColumnsForCategory, normalizeRowId } from '../ui/categoryConfig.js';
 import { EquipmentDialog } from '../ui/EquipmentDialog.jsx';
 import { LocationManagementDialog } from '../ui/LocationManagementDialog.jsx';
+import * as XLSX from 'xlsx';
 
 function toDateInputValue(d) {
   if (!d) return '';
@@ -72,6 +76,13 @@ export default function CategoryPage() {
   const [equipmentDialogOpen, setEquipmentDialogOpen] = useState(false);
   const [locationDialogOpen, setLocationDialogOpen] = useState(false);
   const [selectedRow, setSelectedRow] = useState(null);
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [histSearch, setHistSearch] = useState('');
+  const [histPageModel, setHistPageModel] = useState({ page: 0, pageSize: 10 });
+  const [histRows, setHistRows] = useState([]);
+  const [histRowCount, setHistRowCount] = useState(0);
+  const [histLoading, setHistLoading] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -136,6 +147,166 @@ export default function CategoryPage() {
     showActiveOnly,
   ]);
 
+  const fetchCategoryHistory = useCallback(async () => {
+    if (!historyOpen) return;
+    setHistLoading(true);
+    try {
+      const res = await api.get(`/equipment/${category}/repair-logs`, {
+        params: {
+          q: histSearch || undefined,
+          page: histPageModel.page + 1,
+          pageSize: histPageModel.pageSize,
+        },
+      });
+      const list = (res.data.rows || []).map((r) => ({ id: r._id || r.id, ...r }));
+      setHistRows(list);
+      setHistRowCount(res.data.total || 0);
+    } finally {
+      setHistLoading(false);
+    }
+  }, [category, histPageModel.page, histPageModel.pageSize, histSearch, historyOpen]);
+
+  useEffect(() => {
+    if (historyOpen) fetchCategoryHistory();
+  }, [historyOpen, fetchCategoryHistory]);
+
+  useEffect(() => {
+    if (historyOpen) fetchCategoryHistory();
+  }, [histPageModel, historyOpen, fetchCategoryHistory]);
+
+  const histColumns = useMemo(
+    () => [
+      { field: 'technicians', headerName: 'Technicians', flex: 1, minWidth: 160 },
+      { field: 'description', headerName: 'Description', flex: 1, minWidth: 220 },
+      {
+        field: 'occurredAt',
+        headerName: 'Time & Date',
+        minWidth: 180,
+        renderCell: (params) => {
+          const v = params.row?.occurredAt ? new Date(params.row.occurredAt) : null;
+          return v && !Number.isNaN(v.getTime()) ? v.toLocaleString() : '';
+        },
+      },
+      { field: 'downtimeHours', headerName: 'Downtime (hrs)', minWidth: 140 },
+      { field: 'remarks', headerName: 'Remarks', flex: 1, minWidth: 180 },
+    ],
+    []
+  );
+
+  async function handleExportXlsx() {
+    try {
+      const pageSize = 200;
+      let page = 1;
+      let total = Infinity;
+      const allRows = [];
+      while ((page - 1) * pageSize < total) {
+        const res = await api.get(`/equipment/${category}`, {
+          params: {
+            q: q || undefined,
+            locationId: locationId || undefined,
+            lastFrom: lastFrom || undefined,
+            lastTo: lastTo || undefined,
+            nextFrom: nextFrom || undefined,
+            nextTo: nextTo || undefined,
+            status: showActiveOnly ? 'active' : undefined,
+            page,
+            pageSize,
+            sortField: 'updatedAt',
+            sortDir: 'desc',
+          },
+        });
+        const rowsPage = (res.data.rows || []).map((r) => ({ ...r }));
+        total = res.data.total || rowsPage.length;
+        allRows.push(...rowsPage);
+        page += 1;
+        if (!rowsPage.length) break;
+      }
+
+      // Flatten nested fields
+      const flat = allRows.map((r) => ({
+        ...r,
+        location: r.location?.name || r.location || '',
+        lastEditedBy: r.lastEditedBy?.name || r.lastEditedBy?.email || '',
+        dateInstalled: r.dateInstalled ? new Date(r.dateInstalled).toLocaleDateString() : '',
+        lastPmsDate: r.lastPmsDate ? new Date(r.lastPmsDate).toLocaleDateString() : '',
+        nextPmsDate: r.nextPmsDate ? new Date(r.nextPmsDate).toLocaleDateString() : '',
+        createdAt: r.createdAt ? new Date(r.createdAt).toLocaleString() : '',
+        updatedAt: r.updatedAt ? new Date(r.updatedAt).toLocaleString() : '',
+      }));
+
+      // Build a superset of keys for full dataset and exclude specific fields
+      const excluded = new Set(['_id', '__v', 'createdAt', 'updatedAt']);
+      const allKeys = Array.from(
+        flat.reduce((set, row) => {
+          Object.keys(row).forEach((k) => {
+            if (!excluded.has(k)) set.add(k);
+          });
+          return set;
+        }, new Set())
+      );
+
+      // Pretty label generator (covers all categories, with overrides)
+      const labelOverrides = {
+        brand: 'Brand',
+        serialNumber: 'Serial Number',
+        type: 'Type',
+        capacity: 'Capacity',
+        powerSupply: 'Power Supply',
+        refrigerant: 'Refrigerant',
+        rpm: 'RPM',
+        airDelivery: 'Air Delivery',
+        cfm: 'CFM',
+        psi: 'PSI',
+        tankSize: 'Tank Size',
+        brandGenerator: 'Generator Brand',
+        brandEngine: 'Engine Brand',
+        fuelType: 'Fuel Type',
+        powerOutputKw: 'Power Output (kW)',
+        registrationNumber: 'Registration Number',
+        cylinderDiameter: 'Cylinder Diameter',
+        plateSize: 'Plate Size',
+        motor: 'Motor',
+        power: 'Power',
+        maxPressure: 'Max Pressure',
+        location: 'Location',
+        lastEditedBy: 'Last Edited By',
+        dateInstalled: 'Date Installed',
+        lastPmsDate: 'Last PMS Date',
+        nextPmsDate: 'Next PMS Date',
+        status: 'Status',
+        remarks: 'Remarks',
+      };
+      const toTitle = (s) => s.replace(/[_-]+/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/\s+/g, ' ') // normalize spaces
+        .trim()
+        .split(' ')
+        .map((w) => (w.toUpperCase() === 'PMS' ? 'PMS' : w.charAt(0).toUpperCase() + w.slice(1)))
+        .join(' ');
+      const labelFor = (k) => labelOverrides[k] || toTitle(k);
+
+      const headerLabels = allKeys.map(labelFor);
+
+      // Remap each row to use pretty header labels as keys so exported headers are formatted
+      const data = flat.map((row) => {
+        const obj = {};
+        allKeys.forEach((k) => {
+          obj[labelFor(k)] = row[k] == null ? '' : row[k];
+        });
+        return obj;
+      });
+
+      const ws = XLSX.utils.json_to_sheet(data, { header: headerLabels });
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Equipment');
+      const label = categoryLabel(category) || 'Category';
+      XLSX.writeFile(wb, `${label}-equipment.xlsx`);
+    } catch (e) {
+      // No-op: rely on UI to surface errors if needed
+      // eslint-disable-next-line no-console
+      console.error('Export failed', e);
+    }
+  }
+
   useEffect(() => {
     fetchRows();
   }, [fetchRows]);
@@ -175,6 +346,12 @@ export default function CategoryPage() {
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} width={{ xs: '100%', sm: 'auto' }}>
             <Button variant="outlined" color="inherit" onClick={() => setLocationDialogOpen(true)} sx={{ borderRadius: 999 }}>
               Manage Locations
+            </Button>
+            <Button variant="outlined" color="inherit" onClick={() => setHistoryOpen(true)} sx={{ borderRadius: 999 }}>
+              View Repair History
+            </Button>
+            <Button variant="outlined" color="inherit" onClick={handleExportXlsx} sx={{ borderRadius: 999 }}>
+              Export .xlsx
             </Button>
             <Button variant="contained" onClick={openAdd} sx={{ borderRadius: 999 }}>
               Add Equipment
@@ -321,6 +498,47 @@ export default function CategoryPage() {
           await fetchRows();
         }}
       />
+
+      <Dialog open={historyOpen} onClose={() => setHistoryOpen(false)} maxWidth="md" fullWidth>
+        <DialogTitle>Repair History - {title}</DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={2} sx={{ mt: 1 }}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ xs: 'stretch', sm: 'center' }}>
+              <TextField
+                size="small"
+                placeholder="Search technicians, description, downtime, or remarks"
+                value={histSearch}
+                onChange={(e) => setHistSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    setHistPageModel((p) => ({ ...p, page: 0 }));
+                    fetchCategoryHistory();
+                  }
+                }}
+                fullWidth
+              />
+              <Button variant="outlined" size="small" onClick={fetchCategoryHistory} disabled={histLoading}>
+                Search
+              </Button>
+            </Stack>
+
+            <Box sx={{ height: 480 }}>
+              <DataGrid
+                rows={histRows}
+                columns={histColumns}
+                loading={histLoading}
+                pagination
+                paginationMode="server"
+                paginationModel={histPageModel}
+                onPaginationModelChange={setHistPageModel}
+                rowCount={histRowCount}
+                pageSizeOptions={[10, 25, 50]}
+                disableRowSelectionOnClick
+              />
+            </Box>
+          </Stack>
+        </DialogContent>
+      </Dialog>
 
       <LocationManagementDialog
         open={locationDialogOpen}
